@@ -71,8 +71,12 @@ class ExecuteHarnessActionUseCase(
             val refreshedState = workflowState.read(context.day)
             ExecuteHarnessActionOutcome.Completed(command, processResult, refreshedState)
         } finally {
-            onBeforeLockRelease(acquired.handle)
-            processLock.release(acquired.handle)
+            // UI lifecycle callback(heartbeat cleanup)이 취소·예외를 내더라도 per-machine lock은 반드시 해제한다.
+            try {
+                onBeforeLockRelease(acquired.handle)
+            } finally {
+                processLock.release(acquired.handle)
+            }
         }
     }
 }

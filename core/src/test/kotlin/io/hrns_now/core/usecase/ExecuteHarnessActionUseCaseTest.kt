@@ -27,9 +27,11 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ExecuteHarnessActionUseCaseTest {
@@ -121,6 +123,78 @@ class ExecuteHarnessActionUseCaseTest {
         assertIs<ExecuteHarnessActionOutcome.Rejected>(outcome)
         assertEquals(0, lockCalls)
         assertEquals(0, runnerCalls)
+    }
+
+    @Test
+    fun `lock 해제 직전 UI callback이 예외를 내도 lock은 반드시 release된다`() = runBlocking {
+        var released = false
+        val handle = LockHandle(project.id, day.date, 1L, Instant.EPOCH)
+        val lock = object : ProcessLockPort {
+            override suspend fun acquire(projectId: ProjectId, date: LocalDate, commandKind: HarnessCommandKind) =
+                LockAcquireResult.Acquired(handle)
+            override suspend fun heartbeat(handle: LockHandle) = true
+            override suspend fun release(handle: LockHandle): LockReleaseResult {
+                released = true
+                return LockReleaseResult.Released
+            }
+            override suspend fun inspect(projectId: ProjectId, date: LocalDate) = null
+            override suspend fun forceRelease(projectId: ProjectId, date: LocalDate) = LockReleaseResult.Released
+        }
+        val runner = HarnessRunnerPort { _, _, _ -> ProcessRunResult.Completed(0, null, null, false, false) }
+        val state = object : WorkflowStatePort {
+            override fun read(day: WorkspaceDay): StateReadResult =
+                StateReadResult.Missing(day.dayRoot.resolve("WORKFLOW_STATE.json"))
+        }
+        val expected = IllegalStateException("UI cleanup failed")
+
+        val exception = runCatching {
+            useCase(lock, runner, state).invoke(
+                context = doctorContext(),
+                action = UiAction.RunDoctor,
+                timeout = Duration.ofSeconds(1),
+                cancellationToken = ProcessCancellationToken(),
+                onBeforeLockRelease = { throw expected },
+            )
+        }.exceptionOrNull()
+
+        assertSame(expected, exception)
+        assertTrue(released, "lock must be released even when UI cleanup throws")
+    }
+
+    @Test
+    fun `lock 해제 직전 UI callback이 취소되어도 lock은 반드시 release된다`() = runBlocking {
+        var released = false
+        val handle = LockHandle(project.id, day.date, 1L, Instant.EPOCH)
+        val lock = object : ProcessLockPort {
+            override suspend fun acquire(projectId: ProjectId, date: LocalDate, commandKind: HarnessCommandKind) =
+                LockAcquireResult.Acquired(handle)
+            override suspend fun heartbeat(handle: LockHandle) = true
+            override suspend fun release(handle: LockHandle): LockReleaseResult {
+                released = true
+                return LockReleaseResult.Released
+            }
+            override suspend fun inspect(projectId: ProjectId, date: LocalDate) = null
+            override suspend fun forceRelease(projectId: ProjectId, date: LocalDate) = LockReleaseResult.Released
+        }
+        val runner = HarnessRunnerPort { _, _, _ -> ProcessRunResult.Completed(0, null, null, false, false) }
+        val state = object : WorkflowStatePort {
+            override fun read(day: WorkspaceDay): StateReadResult =
+                StateReadResult.Missing(day.dayRoot.resolve("WORKFLOW_STATE.json"))
+        }
+        val expected = CancellationException("UI cleanup cancelled")
+
+        val exception = runCatching {
+            useCase(lock, runner, state).invoke(
+                context = doctorContext(),
+                action = UiAction.RunDoctor,
+                timeout = Duration.ofSeconds(1),
+                cancellationToken = ProcessCancellationToken(),
+                onBeforeLockRelease = { throw expected },
+            )
+        }.exceptionOrNull()
+
+        assertSame(expected, exception)
+        assertTrue(released, "lock must be released even when UI cleanup is cancelled")
     }
 
     private fun useCase(
