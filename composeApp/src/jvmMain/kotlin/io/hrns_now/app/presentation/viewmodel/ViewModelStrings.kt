@@ -3,6 +3,7 @@ package io.hrns_now.app.presentation.viewmodel
 import io.hrns_now.core.domain.model.AppLocale
 import io.hrns_now.core.domain.model.RuntimeIssue
 import io.hrns_now.core.domain.model.RuntimeSource
+import io.hrns_now.core.port.WorkspaceExportResult
 import io.hrns_now.core.usecase.RegistrationRejectionReason
 import java.time.LocalDate
 
@@ -13,6 +14,41 @@ import java.time.LocalDate
  * 어댑터가 이미 안전하게 만든 하위 오류 상세로만 그대로 이어붙인다 — session ID/secret/raw
  * process output은 여기서도 새로 노출하지 않는다.
  */
+
+fun workspaceExportUnreadableNotification(locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "작업공간을 읽을 수 없습니다."
+    AppLocale.English -> "Could not read the workspace."
+}
+
+fun workspaceExportEmptyNotification(locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "내보낼 작업공간 파일이 없습니다."
+    AppLocale.English -> "There are no workspace files to export."
+}
+
+fun workspaceExportSuccessNotification(result: WorkspaceExportResult.Exported, locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "Workspace ZIP을 ${result.destination}에 저장했습니다. 파일 ${result.files.size}개, 빠진 필수 파일 ${result.missingRequired.size}개, 내보내는 중 변경 감지 ${result.changedDuringExport.size}개."
+    AppLocale.English -> "Saved Workspace ZIP to ${result.destination}. Files: ${result.files.size}, missing required files: ${result.missingRequired.size}, changes detected during export: ${result.changedDuringExport.size}."
+}
+
+fun workspaceExportLockedNotification(date: LocalDate, locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "$date 작업공간이 잠겨 있어 내보낼 수 없습니다."
+    AppLocale.English -> "The workspace for $date is locked and cannot be exported."
+}
+
+fun workspaceExportDestinationExistsNotification(locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "저장 위치에 파일이 이미 있습니다."
+    AppLocale.English -> "A file already exists at the save location."
+}
+
+fun workspaceExportDestinationInsideNotification(locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "작업공간 밖의 저장 위치를 선택하세요."
+    AppLocale.English -> "Choose a save location outside the workspace."
+}
+
+fun workspaceExportFailedNotification(reason: String, locale: AppLocale): String = when (locale) {
+    AppLocale.Korean -> "Workspace ZIP 내보내기 실패 ($reason)"
+    AppLocale.English -> "Workspace ZIP export failed ($reason)"
+}
 
 private fun runtimeSourceLabel(source: RuntimeSource, locale: AppLocale): String = when (locale) {
     AppLocale.Korean -> when (source) {

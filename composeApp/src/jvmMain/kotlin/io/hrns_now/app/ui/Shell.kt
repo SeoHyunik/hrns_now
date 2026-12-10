@@ -199,6 +199,7 @@ private fun ReadyShell(
                     activeProjectSourceLabel = state.activeProjectSourceLabel,
                     registryMessage = state.registryMessage,
                     registrationFeedback = state.registrationFeedback,
+                    workspaceExport = state.workspaceExport,
                     needsProjectPreparation = state.needsProjectPreparation,
                     onUiEvent = onUiEvent,
                 )

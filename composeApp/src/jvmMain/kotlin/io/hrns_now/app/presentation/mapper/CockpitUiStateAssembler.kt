@@ -8,6 +8,7 @@ import io.hrns_now.app.presentation.model.CockpitActionItem
 import io.hrns_now.app.presentation.model.CockpitProjection
 import io.hrns_now.app.presentation.model.HrnsUiState
 import io.hrns_now.app.presentation.model.RegistrationFeedback
+import io.hrns_now.app.presentation.model.WorkspaceExportFeedback
 import io.hrns_now.app.presentation.model.RegistryProjectItem
 import io.hrns_now.app.presentation.model.RunStatusProjection
 import io.hrns_now.app.presentation.model.WorkspaceDayItem
@@ -57,6 +58,7 @@ class CockpitUiStateAssembler(
         registrationFeedback: RegistrationFeedback = RegistrationFeedback.Idle,
         needsProjectPreparation: Boolean = false,
         locale: AppLocale = AppLocale.Korean,
+        workspaceExport: WorkspaceExportFeedback = WorkspaceExportFeedback.Idle,
     ): HrnsUiState.Ready {
         val actionPolicyCockpit = cockpitAssembler.assemble(
             projectConnected = loaded.projectConnected,
@@ -136,6 +138,7 @@ class CockpitUiStateAssembler(
             activeProjectSourceLabel = activeProjectSource.displayLabel(locale),
             registryMessage = registryMessage,
             registrationFeedback = registrationFeedback,
+            workspaceExport = workspaceExport,
             needsProjectPreparation = needsProjectPreparation,
         )
     }

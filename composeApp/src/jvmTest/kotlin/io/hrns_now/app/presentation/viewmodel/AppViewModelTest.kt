@@ -3,6 +3,7 @@ package io.hrns_now.app.presentation.viewmodel
 import io.hrns_now.app.presentation.model.HrnsUiEvent
 import io.hrns_now.app.presentation.model.HrnsUiState
 import io.hrns_now.app.presentation.model.RegistrationFeedback
+import io.hrns_now.app.presentation.model.WorkspaceExportFeedback
 import io.hrns_now.app.presentation.model.ProjectOnboardingOutcome
 import io.hrns_now.app.presentation.model.NotificationTone
 import io.hrns_now.core.config.PathProbeKind
@@ -76,6 +77,11 @@ import io.hrns_now.core.port.GitStatusPort
 import io.hrns_now.core.port.TodayStrategyReaderPort
 import io.hrns_now.core.port.UiPreferencesPort
 import io.hrns_now.core.port.WorkflowStatePort
+import io.hrns_now.core.port.WorkspaceExportExclusions
+import io.hrns_now.core.port.WorkspaceExportFile
+import io.hrns_now.core.port.WorkspaceExportPort
+import io.hrns_now.core.port.WorkspaceExportPreview
+import io.hrns_now.core.port.WorkspaceExportResult
 import io.hrns_now.core.result.HarnessDiagnosticContract
 import io.hrns_now.core.result.HarnessOverallStatus
 import io.hrns_now.core.result.ProcessRunResult
@@ -85,6 +91,7 @@ import io.hrns_now.core.result.StateReadResult
 import io.hrns_now.core.usecase.ClearActiveProjectUseCase
 import io.hrns_now.core.usecase.DeleteProjectUseCase
 import io.hrns_now.core.usecase.ExecuteHarnessActionUseCase
+import io.hrns_now.core.usecase.ExportWorkspaceUseCase
 import io.hrns_now.core.usecase.HarnessCommandMapper
 import io.hrns_now.core.usecase.LoadCockpitUseCase
 import io.hrns_now.core.usecase.LoadProjectsUseCase
@@ -99,6 +106,8 @@ import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -446,6 +455,45 @@ class AppViewModelTest {
         statePort = statePort,
     )
 
+    private class FakeWorkspaceExportPort(
+        var previewValue: WorkspaceExportPreview? = WorkspaceExportPreview(
+            dates = listOf(LocalDate.of(2026, 6, 24), LocalDate.of(2026, 6, 25)),
+            files = listOf(
+                WorkspaceExportFile("2026-06-24/REQUEST_INBOX.md", 1024),
+                WorkspaceExportFile("2026-06-25/WORKFLOW_STATE.json", 2048),
+            ),
+            missingRequired = listOf("2026-06-24/HANDOFF.md"),
+            excluded = WorkspaceExportExclusions(1, 2, 3, 4),
+        ),
+        private val exportResult: WorkspaceExportResult? = null,
+    ) : WorkspaceExportPort {
+        val previewRoots = mutableListOf<Path>()
+        val exportCalls = mutableListOf<Triple<ProjectId, Path, Path>>()
+
+        override fun preview(projectWorkspaceRoot: Path): WorkspaceExportPreview? {
+            previewRoots += listOf(projectWorkspaceRoot)
+            return previewValue
+        }
+
+        override fun export(
+            projectId: ProjectId,
+            projectWorkspaceRoot: Path,
+            destination: Path,
+            createdAt: Instant,
+        ): WorkspaceExportResult {
+            exportCalls += Triple(projectId, projectWorkspaceRoot, destination)
+            exportResult?.let { return it }
+            val preview = checkNotNull(previewValue)
+            return WorkspaceExportResult.Exported(
+                destination = destination,
+                files = preview.files,
+                missingRequired = preview.missingRequired,
+                changedDuringExport = listOf(preview.files.first().path),
+                excluded = preview.excluded,
+            )
+        }
+    }
+
     private fun newViewModel(
         statePort: WorkflowStatePort,
         dispatcher: CoroutineDispatcher,
@@ -471,6 +519,7 @@ class AppViewModelTest {
         todayStrategyReader: TodayStrategyReaderPort = TodayStrategyReaderPort { null },
         gitStatusPort: GitStatusPort = GitStatusPort { RepositoryStatus.Clean },
         uiPreferencesPort: UiPreferencesPort = FakeUiPreferencesPort(),
+        workspaceExport: WorkspaceExportPort = FakeWorkspaceExportPort(),
     ): AppViewModel = AppViewModel(
         loadCockpit = loadUseCase(
             statePort,
@@ -511,7 +560,379 @@ class AppViewModelTest {
         pollIntervalMillis = pollIntervalMillis,
         clock = { fixedInstant },
         mainDispatcher = dispatcher,
+        exportWorkspace = ExportWorkspaceUseCase(workspaceExport, processLock, clock = { fixedInstant }),
     )
+
+    @Test
+    fun `workspace export request without an active project is ignored`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val exporter = FakeWorkspaceExportPort()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertTrue(exporter.previewRoots.isEmpty())
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export shows the preview and suggested ZIP name`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+
+            val ready = assertIs<HrnsUiState.Ready>(viewModel.state.value)
+            val preview = assertIs<WorkspaceExportFeedback.Preview>(ready.workspaceExport)
+            val timestamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneId.systemDefault()).format(fixedInstant)
+            assertEquals(
+                WorkspaceExportFeedback.Preview(
+                    projectId = project.id,
+                    dateCount = 2,
+                    fileCount = 2,
+                    totalBytes = 3072L,
+                    missingRequired = listOf("2026-06-24/HANDOFF.md"),
+                    excluded = WorkspaceExportExclusions(1, 2, 3, 4),
+                    suggestedFileName = "${project.id.value}-workspace-$timestamp.zip",
+                ),
+                preview,
+            )
+            assertEquals(listOf(project.projectWorkspaceRoot), exporter.previewRoots)
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export unreadable preview reports failure`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort(previewValue = null)
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Failure, notification.tone)
+            assertTrue(notification.message.contains("작업공간을 읽을 수 없습니다"))
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export empty preview reports an informational notification`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        exporter.previewValue = exporter.previewValue?.copy(files = emptyList())
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Info, notification.tone)
+            assertTrue(notification.message.contains("내보낼 작업공간 파일이 없습니다"))
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export dismissal clears the preview`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            assertIs<WorkspaceExportFeedback.Preview>(assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportDismissed)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export confirmation without preview is ignored`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertTrue(exporter.previewRoots.isEmpty())
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export confirms the selected destination and reports success`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertEquals(listOf(Triple(project.id, project.projectWorkspaceRoot, destination)), exporter.exportCalls)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Success, notification.tone)
+            assertTrue(notification.message.contains(destination.toString()))
+            assertTrue(notification.message.contains("파일 2개, 빠진 필수 파일 1개, 내보내는 중 변경 감지 1개"))
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export reports the locked date`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val date = LocalDate.of(2026, 6, 24)
+        val lock = FakeProcessLockPort(clock = { fixedInstant })
+        lock.acquire(project.id, date, HarnessCommandKind.Doctor)
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+            processLock = lock,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Failure, notification.tone)
+            assertTrue(notification.message.contains("$date 작업공간이 잠겨"))
+            assertTrue(exporter.exportCalls.isEmpty())
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export reports an existing destination`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort(exportResult = WorkspaceExportResult.DestinationExists)
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Failure, notification.tone)
+            assertTrue(notification.message.contains("저장 위치에 파일이 이미 있습니다"))
+            assertEquals(1, exporter.exportCalls.size)
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export reports the adapter failure reason`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort(exportResult = WorkspaceExportResult.Failed("write failed"))
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            val notification = viewModel.notifications.value.single()
+            assertEquals(NotificationTone.Failure, notification.tone)
+            assertTrue(notification.message.contains("Workspace ZIP 내보내기 실패 (write failed)"))
+            assertEquals(1, exporter.exportCalls.size)
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export ignores repeat requests and confirmations while exporting`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val inspectResult = CompletableDeferred<Unit>()
+        val lock = object : ProcessLockPort by FakeProcessLockPort(clock = { fixedInstant }) {
+            override suspend fun inspect(projectId: ProjectId, date: LocalDate): LockInspection? {
+                if (date == LocalDate.of(2026, 6, 24)) inspectResult.await()
+                return null
+            }
+        }
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+            processLock = lock,
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            val destination = Path.of("workspace.zip")
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+            runCurrent()
+            assertEquals(WorkspaceExportFeedback.Exporting, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportConfirmed(Path.of("duplicate.zip")))
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+            assertEquals(WorkspaceExportFeedback.Exporting, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertEquals(2, exporter.previewRoots.size)
+            assertTrue(exporter.exportCalls.isEmpty())
+            inspectResult.complete(Unit)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertEquals(listOf(Triple(project.id, project.projectWorkspaceRoot, destination)), exporter.exportCalls)
+        } finally {
+            viewModel.dispose()
+        }
+    }
+
+    @Test
+    fun `workspace export request is ignored while Harness runs`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val project = harnessProject("a", "S:\\project-a")
+        val registry = FakeProjectRegistryPort(initialProjects = listOf(project), initialActiveId = project.id)
+        val exporter = FakeWorkspaceExportPort()
+        val runnerResult = CompletableDeferred<ProcessRunResult>()
+        val viewModel = newViewModel(
+            statePort = FakeStatePort { StateReadResult.Missing(Path.of("WORKFLOW_STATE.json")) },
+            dispatcher = dispatcher,
+            registry = registry,
+            workspaceExport = exporter,
+            harnessRunner = HarnessRunnerPort { _, _, _ -> runnerResult.await() },
+        )
+        try {
+            runCurrent()
+            viewModel.onEvent(HrnsUiEvent.ActionRequested(UiAction.RunDoctor))
+            runCurrent()
+            assertTrue(assertIs<HrnsUiState.Ready>(viewModel.state.value).runStatus.isRunning)
+            viewModel.onEvent(HrnsUiEvent.WorkspaceExportRequested)
+            runCurrent()
+
+            assertEquals(WorkspaceExportFeedback.Idle, assertIs<HrnsUiState.Ready>(viewModel.state.value).workspaceExport)
+            assertTrue(exporter.previewRoots.isEmpty())
+            assertTrue(exporter.exportCalls.isEmpty())
+            runnerResult.complete(successfulDoctorResult())
+            runCurrent()
+        } finally {
+            viewModel.dispose()
+        }
+    }
 
     @Test
     fun `초기 로딩은 IO dispatcher 경로를 거쳐 Ready 상태를 한 번 발행한다`() = runTest {

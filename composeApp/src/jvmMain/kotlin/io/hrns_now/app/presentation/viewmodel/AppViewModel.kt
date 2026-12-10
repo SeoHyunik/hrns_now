@@ -16,6 +16,7 @@ import io.hrns_now.app.presentation.model.HrnsUiState
 import io.hrns_now.app.presentation.model.NotificationItem
 import io.hrns_now.app.presentation.model.NotificationTone
 import io.hrns_now.app.presentation.model.RegistrationFeedback
+import io.hrns_now.app.presentation.model.WorkspaceExportFeedback
 import io.hrns_now.app.presentation.model.ProjectOnboardingOutcome
 import io.hrns_now.app.presentation.NotificationCenter
 import io.hrns_now.core.config.WorkspaceConfig
@@ -63,6 +64,11 @@ import io.hrns_now.core.port.ProcessLockPort
 import io.hrns_now.core.port.RuntimeSourceResolverPort
 import io.hrns_now.core.port.TodayStrategyReaderPort
 import io.hrns_now.core.port.UiPreferencesPort
+import io.hrns_now.core.port.WorkspaceExportPort
+import io.hrns_now.core.port.WorkspaceExportPreview
+import io.hrns_now.core.port.WorkspaceExportResult
+import io.hrns_now.core.usecase.ExportWorkspaceOutcome
+import io.hrns_now.core.usecase.ExportWorkspaceUseCase
 import io.hrns_now.core.usecase.ExecuteHarnessActionOutcome
 import io.hrns_now.core.usecase.ExecuteHarnessActionUseCase
 import io.hrns_now.core.usecase.HarnessExecutionContext
@@ -160,6 +166,20 @@ class AppViewModel(
     private val clock: () -> Instant = Instant::now,
     private val notificationCenter: NotificationCenter = NotificationCenter(clock = clock),
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val exportWorkspace: ExportWorkspaceUseCase = ExportWorkspaceUseCase(
+        object : WorkspaceExportPort {
+            override fun preview(projectWorkspaceRoot: Path): WorkspaceExportPreview? = null
+
+            override fun export(
+                projectId: ProjectId,
+                projectWorkspaceRoot: Path,
+                destination: Path,
+                createdAt: Instant,
+            ): WorkspaceExportResult = WorkspaceExportResult.Failed("not configured")
+        },
+        processLock,
+        clock = clock,
+    ),
 ) : ViewModel(CoroutineScope(SupervisorJob() + mainDispatcher)) {
 
     private val _state = MutableStateFlow<HrnsUiState>(HrnsUiState.Loading)
@@ -197,6 +217,7 @@ class AppViewModel(
     private var registryProjects: List<HarnessProject> = emptyList()
     private var registryMessage: String? = null
     private var registrationFeedback: RegistrationFeedback = RegistrationFeedback.Idle
+    private var workspaceExport: WorkspaceExportFeedback = WorkspaceExportFeedback.Idle
 
     private var selectedDay: WorkspaceDaySelection? = null
     private var availableDates: List<LocalDate> = emptyList()
@@ -275,6 +296,14 @@ class AppViewModel(
             is HrnsUiEvent.ProjectRegistrationRequested ->
                 viewModelScope.launch { onProjectRegistrationRequested(event.candidate, event.prepareWorkspace) }
             HrnsUiEvent.RegistrationFeedbackDismissed -> pushRegistrationFeedback(RegistrationFeedback.Idle)
+            HrnsUiEvent.WorkspaceExportRequested -> viewModelScope.launch { onWorkspaceExportRequested() }
+            is HrnsUiEvent.WorkspaceExportConfirmed ->
+                viewModelScope.launch { onWorkspaceExportConfirmed(event.destination) }
+            HrnsUiEvent.WorkspaceExportDismissed -> {
+                if (workspaceExport is WorkspaceExportFeedback.Preview) {
+                    pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+                }
+            }
             is HrnsUiEvent.ProjectDeletionRequested -> viewModelScope.launch { onProjectDeletionRequested(event.id) }
             HrnsUiEvent.ActiveProjectReleaseRequested -> viewModelScope.launch { onActiveProjectReleaseRequested() }
             HrnsUiEvent.ProjectOnboardingRequested -> requestProjectOnboarding()
@@ -479,6 +508,76 @@ class AppViewModel(
             RegistrationRejectionReason.InvalidExternalKitPathFormat,
             -> false
         }
+
+    private fun pushWorkspaceExport(feedback: WorkspaceExportFeedback) {
+        workspaceExport = feedback
+        val current = _state.value as? HrnsUiState.Ready ?: return
+        _state.value = current.copy(workspaceExport = feedback)
+    }
+
+    private suspend fun onWorkspaceExportRequested() {
+        val project = activeProject ?: return
+        if (workspaceExport != WorkspaceExportFeedback.Idle) return
+        if (harnessRunJob?.isActive == true || projectOnboardingJob?.isActive == true) return
+
+        pushWorkspaceExport(WorkspaceExportFeedback.Loading)
+        val preview = withContext(ioDispatcher) { exportWorkspace.preview(project.projectWorkspaceRoot) }
+        if (activeProject?.id != project.id) {
+            pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+            return
+        }
+        if (preview == null) {
+            pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+            notificationCenter.push(workspaceExportUnreadableNotification(currentLocale), NotificationTone.Failure)
+            return
+        }
+        if (preview.files.isEmpty()) {
+            pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+            notificationCenter.push(workspaceExportEmptyNotification(currentLocale), NotificationTone.Info)
+            return
+        }
+        val timestamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+            .withZone(ZoneId.systemDefault()).format(clock())
+        pushWorkspaceExport(
+            WorkspaceExportFeedback.Preview(
+                projectId = project.id,
+                dateCount = preview.dates.size,
+                fileCount = preview.files.size,
+                totalBytes = preview.totalBytes,
+                missingRequired = preview.missingRequired,
+                excluded = preview.excluded,
+                suggestedFileName = "${project.id.value}-workspace-$timestamp.zip",
+            ),
+        )
+    }
+
+    private suspend fun onWorkspaceExportConfirmed(destination: Path) {
+        val preview = workspaceExport as? WorkspaceExportFeedback.Preview ?: return
+        val project = activeProject
+        if (project == null || project.id != preview.projectId ||
+            harnessRunJob?.isActive == true || projectOnboardingJob?.isActive == true
+        ) {
+            pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+            return
+        }
+
+        pushWorkspaceExport(WorkspaceExportFeedback.Exporting)
+        val outcome = withContext(ioDispatcher) {
+            exportWorkspace.invoke(project.id, project.projectWorkspaceRoot, destination)
+        }
+        pushWorkspaceExport(WorkspaceExportFeedback.Idle)
+        val locale = currentLocale
+        val message = when (outcome) {
+            is ExportWorkspaceOutcome.Exported -> workspaceExportSuccessNotification(outcome.result, locale)
+            is ExportWorkspaceOutcome.Locked -> workspaceExportLockedNotification(outcome.date, locale)
+            ExportWorkspaceOutcome.NothingToExport -> workspaceExportEmptyNotification(locale)
+            ExportWorkspaceOutcome.DestinationExists -> workspaceExportDestinationExistsNotification(locale)
+            ExportWorkspaceOutcome.DestinationInsideWorkspace -> workspaceExportDestinationInsideNotification(locale)
+            is ExportWorkspaceOutcome.Failed -> workspaceExportFailedNotification(outcome.reason, locale)
+        }
+        val tone = if (outcome is ExportWorkspaceOutcome.Exported) NotificationTone.Success else NotificationTone.Failure
+        notificationCenter.push(message, tone)
+    }
 
     private fun pushRegistrationFeedback(feedback: RegistrationFeedback) {
         registrationFeedback = feedback
@@ -769,6 +868,7 @@ class AppViewModel(
             runtimeResolution = runtimeResolution,
             today = todayLocalDate(),
             registrationFeedback = registrationFeedback,
+            workspaceExport = workspaceExport,
             needsProjectPreparation = needsProjectPreparation,
             locale = currentLocale,
         )

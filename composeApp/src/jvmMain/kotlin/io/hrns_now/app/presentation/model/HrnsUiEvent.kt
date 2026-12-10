@@ -4,6 +4,7 @@ import io.hrns_now.core.domain.model.ProjectId
 import io.hrns_now.core.domain.model.RequestEntryDraft
 import io.hrns_now.core.domain.model.UiAction
 import io.hrns_now.core.usecase.RegisterProjectCandidate
+import java.nio.file.Path
 import java.time.LocalDate
 
 /** Screen에서 ViewModel로 전달하는 typed UI event다. 표시 label은 식별자로 사용하지 않는다. */
@@ -31,6 +32,15 @@ sealed interface HrnsUiEvent {
 
     /** 등록 modal을 닫을 때 이전 시도의 running/success/failure 표시를 지운다. */
     data object RegistrationFeedbackDismissed : HrnsUiEvent
+
+    /** Opens the active project's export preview. */
+    data object WorkspaceExportRequested : HrnsUiEvent
+
+    /** Exports to the path chosen in the save dialog. */
+    data class WorkspaceExportConfirmed(val destination: Path) : HrnsUiEvent
+
+    /** Dismisses the preview after either dialog is cancelled. */
+    data object WorkspaceExportDismissed : HrnsUiEvent
     data class ProjectDeletionRequested(val id: ProjectId) : HrnsUiEvent
 
     /**

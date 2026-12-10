@@ -47,6 +47,7 @@ import io.hrns_now.app.presentation.model.RegistryProjectItem
 import io.hrns_now.app.presentation.model.WorkspaceDayItem
 import io.hrns_now.app.presentation.model.RecoveryProjection
 import io.hrns_now.app.presentation.model.RegistrationFeedback
+import io.hrns_now.app.presentation.model.WorkspaceExportFeedback
 import io.hrns_now.app.presentation.model.RunStatusProjection
 import io.hrns_now.app.presentation.model.SetupProjection
 import io.hrns_now.app.presentation.model.TodayWorkProjection
@@ -58,6 +59,9 @@ import io.hrns_now.core.domain.model.RequestEntryType
 import io.hrns_now.core.domain.model.UiAction
 import io.hrns_now.core.domain.model.DEFAULT_HARNESS_PROFILE_ID
 import io.hrns_now.core.usecase.RegisterProjectCandidate
+import java.awt.FileDialog
+import java.awt.Frame
+import java.nio.file.Path
 import java.time.LocalDate
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -83,6 +87,7 @@ fun ScreenRoute(
     activeProjectSourceLabel: String,
     registryMessage: String?,
     registrationFeedback: RegistrationFeedback,
+    workspaceExport: WorkspaceExportFeedback,
     needsProjectPreparation: Boolean,
     onUiEvent: (HrnsUiEvent) -> Unit,
 ) {
@@ -96,6 +101,7 @@ fun ScreenRoute(
             workspaceDays = workspaceDays,
             todayDate = todayDate,
             registrationFeedback = registrationFeedback,
+            workspaceExport = workspaceExport,
             selectedDayReadOnly = cockpitProjection.isReadOnlyDay,
             activeProjectSourceLabel = activeProjectSourceLabel,
             registryMessage = registryMessage,
@@ -197,6 +203,7 @@ fun SetupScreen(
     workspaceDays: List<WorkspaceDayItem> = emptyList(),
     todayDate: LocalDate = LocalDate.now(),
     registrationFeedback: RegistrationFeedback = RegistrationFeedback.Idle,
+    workspaceExport: WorkspaceExportFeedback = WorkspaceExportFeedback.Idle,
     selectedDayReadOnly: Boolean = false,
     activeProjectSourceLabel: String = "",
     registryMessage: String? = null,
@@ -222,6 +229,7 @@ fun SetupScreen(
         // 사용자가 화면을 열자마자 어느 프로젝트를 보고 있는지 알 수 있어야 한다.
         ActiveProjectSummaryCard(
             projectName = activeProjectName,
+            workspaceExport = workspaceExport,
             profileLabel = activeProjectProfileLabel,
             isStale = activeProjectIsStale,
             runtimeSourceLabel = activeProjectRuntimeSourceLabel,
@@ -310,6 +318,10 @@ fun SetupScreen(
             }
         }
     }
+
+    if (workspaceExport is WorkspaceExportFeedback.Preview) {
+        WorkspaceExportConfirmDialog(workspaceExport, strings, onUiEvent)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -319,6 +331,7 @@ fun SetupScreen(
 @Composable
 private fun ActiveProjectSummaryCard(
     projectName: String?,
+    workspaceExport: WorkspaceExportFeedback,
     profileLabel: String,
     isStale: Boolean,
     runtimeSourceLabel: String,
@@ -366,6 +379,21 @@ private fun ActiveProjectSummaryCard(
                         text = strings.setup.releaseActiveProjectButton,
                         enabled = true,
                         onClick = { onUiEvent(HrnsUiEvent.ActiveProjectReleaseRequested) },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    HrnsActionButton(
+                        text = strings.setup.workspaceExportButton,
+                        enabled = workspaceExport == WorkspaceExportFeedback.Idle,
+                        onClick = { onUiEvent(HrnsUiEvent.WorkspaceExportRequested) },
+                    )
+                }
+                if (workspaceExport == WorkspaceExportFeedback.Loading ||
+                    workspaceExport == WorkspaceExportFeedback.Exporting
+                ) {
+                    Text(
+                        text = strings.setup.workspaceExportProgress,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.secondaryText,
                     )
                 }
                 if (needsProjectPreparation) {
@@ -861,6 +889,80 @@ private fun OnboardingConfirmDialog(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun WorkspaceExportConfirmDialog(
+    preview: WorkspaceExportFeedback.Preview,
+    strings: AppStrings,
+    onUiEvent: (HrnsUiEvent) -> Unit,
+) {
+    val colors = LocalHrnsColors.current
+    val setup = strings.setup
+    val dismiss = { onUiEvent(HrnsUiEvent.WorkspaceExportDismissed) }
+    val missing = preview.missingRequired.take(5).toMutableList()
+    if (preview.missingRequired.size > 5) {
+        missing += setup.workspaceExportMore.format(preview.missingRequired.size - 5)
+    }
+    ModalDialog(title = setup.workspaceExportTitle, onDismissRequest = dismiss) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            KeyValueGrid(
+                rows = listOf(
+                    setup.workspaceExportDates to preview.dateCount.toString(),
+                    setup.workspaceExportFiles to preview.fileCount.toString(),
+                    setup.workspaceExportSize to formatWorkspaceExportSize(preview.totalBytes),
+                    setup.workspaceExportMissing to "${preview.missingRequired.size}" +
+                        missing.joinToString(separator = "\n", prefix = if (missing.isEmpty()) "" else "\n"),
+                    setup.workspaceExportExcluded to setup.workspaceExportExclusionCounts.format(
+                        preview.excluded.logs, preview.excluded.legacy, preview.excluded.unknown, preview.excluded.links,
+                    ),
+                ),
+            )
+            Text(
+                text = setup.workspaceExportShareNote,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                color = colors.secondaryText,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                HrnsActionButton(
+                    text = setup.workspaceExportCancel,
+                    primary = false,
+                    enabled = true,
+                    onClick = dismiss,
+                )
+                HrnsActionButton(
+                    text = setup.workspaceExportChooseDestination,
+                    primary = true,
+                    enabled = true,
+                    onClick = {
+                        val destination = chooseExportDestination(setup.workspaceExportSaveTitle, preview.suggestedFileName)
+                        if (destination == null) {
+                            dismiss()
+                        } else {
+                            onUiEvent(HrnsUiEvent.WorkspaceExportConfirmed(destination))
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun formatWorkspaceExportSize(bytes: Long): String =
+    if (bytes >= 1024 * 1024) "%.1f MB".format(bytes / (1024.0 * 1024)) else "%.1f KB".format(bytes / 1024.0)
+
+private fun chooseExportDestination(title: String, fileName: String): Path? {
+    val dialog = FileDialog(null as Frame?, title, FileDialog.SAVE)
+    try {
+        dialog.file = fileName
+        dialog.isVisible = true
+        val file = dialog.file ?: return null
+        val directory = dialog.directory ?: return null
+        val zipName = if (file.endsWith(".zip", ignoreCase = true)) file else "$file.zip"
+        return Path.of(directory, zipName)
+    } finally {
+        dialog.dispose()
     }
 }
 

@@ -39,6 +39,8 @@ import io.hrns_now.core.domain.policy.WorkspaceDaySelectionPolicy
 import io.hrns_now.core.usecase.ClearActiveProjectUseCase
 import io.hrns_now.core.usecase.DeleteProjectUseCase
 import io.hrns_now.core.usecase.ExecuteHarnessActionUseCase
+import io.hrns_now.core.usecase.ExportWorkspaceUseCase
+import io.hrns_now.infra.export.ZipWorkspaceExportAdapter
 import io.hrns_now.core.usecase.HarnessCommandMapper
 import io.hrns_now.core.usecase.LoadCockpitUseCase
 import io.hrns_now.core.usecase.LoadProjectsUseCase
@@ -296,5 +298,6 @@ private fun createProductionViewModel(): AppViewModel {
         gitStatusPort = CommandLineGitStatusAdapter(),
         uiPreferencesPort = UiPreferencesFileAdapter(resolveUiPreferencesPath()),
         recoveryDiagnosticsPort = WorkspaceRecoveryDiagnosticsAdapter(),
+        exportWorkspace = ExportWorkspaceUseCase(ZipWorkspaceExportAdapter(), processLock),
     )
 }
